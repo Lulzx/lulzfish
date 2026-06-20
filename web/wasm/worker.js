@@ -1,11 +1,32 @@
-import createLulzfishModule from "./lulzfish.js";
+import createLulzfishModule from "./lulzfish.js?v=p8";
+
+// Cache-busting version, bumped each deploy so returning visitors never run a
+// stale engine binary. Applied to the .wasm fetch via locateFile below.
+const ASSET_VERSION = "p8";
 
 let modulePromise = null;
 let api = null;
 let playerColor = "white";
 let depth = 2;
+// Pacifist / defensive style: centipawns docked from the engine's own captures.
+// 0 = normal play, ~10000 = never capture unless forced.
+let captureAversion = 30;  // repurposed: now Contempt (aggressive draw avoidance)
+// Per-move thinking time (ms) for the engine's own moves. Higher = stronger.
+let moveBudget = 2500;
 
 const MAX_DEPTH = 6;
+
+function applyEngineOptions(payload) {
+  if (payload && payload.captureAversion !== undefined) {
+    // Now controls Contempt (can be negative); keep api name for wasm compat
+    captureAversion = Math.max(-100, Math.min(100, Number(payload.captureAversion) || 30));
+  }
+  if (payload && payload.moveBudget !== undefined) {
+    moveBudget = Math.max(0, Math.min(60000, Number(payload.moveBudget) || 0));
+  }
+  if (api && api.setCaptureAversion) api.setCaptureAversion(captureAversion);
+  if (api && api.setMoveBudget) api.setMoveBudget(moveBudget);
+}
 
 function parseState(raw) {
   const data = JSON.parse(raw);
@@ -27,7 +48,9 @@ function parseJson(raw) {
 
 async function ensureApi() {
   if (!modulePromise) {
-    modulePromise = createLulzfishModule();
+    modulePromise = createLulzfishModule({
+      locateFile: (path) => (path.endsWith(".wasm") ? `${path}?v=${ASSET_VERSION}` : path),
+    });
   }
   const Module = await modulePromise;
   if (!api) {
@@ -41,6 +64,8 @@ async function ensureApi() {
       features: Module.cwrap("lulzfish_features_json", "string", []),
       attackHeatmap: Module.cwrap("lulzfish_attack_heatmap_json", "string", []),
       clearSearch: Module.cwrap("lulzfish_clear_search", null, []),
+      setCaptureAversion: Module.cwrap("lulzfish_set_capture_aversion", "number", ["number"]),
+      setMoveBudget: Module.cwrap("lulzfish_set_move_budget", "number", ["number"]),
     };
   }
   return api;
@@ -88,6 +113,7 @@ async function init(payload) {
   await ensureApi();
   playerColor = payload.playerColor || "white";
   depth = clampDepth(payload.depth);
+  applyEngineOptions(payload);
   api.clearSearch();
   const state = parseState(api.newGame());
   return maybePlayEngine(state, { progressive: true, onProgress: payload.onProgress });
@@ -97,6 +123,7 @@ async function newGame(payload) {
   await ensureApi();
   playerColor = payload.playerColor || "white";
   depth = clampDepth(payload.depth);
+  applyEngineOptions(payload);
   api.clearSearch();
   const state = parseState(api.newGame());
   return maybePlayEngine(state, { progressive: true, onProgress: payload.onProgress });
@@ -174,6 +201,11 @@ self.onmessage = async (event) => {
       data = await playerMove(payload);
     } else if (type === "engineMove") {
       data = await engineMove(withProgress);
+    } else if (type === "setOptions") {
+      await ensureApi();
+      if (payload.depth !== undefined) depth = clampDepth(payload.depth);
+      applyEngineOptions(payload);
+      data = { captureAversion, depth };  // captureAversion now means contempt for aggressive style
     } else if (type === "state") {
       data = await currentState();
     } else if (type === "analyze") {

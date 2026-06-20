@@ -4,6 +4,7 @@
 #include "sheaftop.hpp"
 #include "lulzfish/core/position.hpp"
 #include "lulzfish/core/attacks.hpp"
+#include "lulzfish/search/search.hpp"  // for root_material (aggression)
 
 #include <algorithm>
 #include <array>
@@ -548,7 +549,7 @@ int relational_score(const Position& pos, const PositionGraph& graph, Color colo
         int attacker_value = piece_value(type_of(attacker));
         int victim_value = piece_value(type_of(victim));
         score += 3 + victim_value / 90;
-        if (victim_value > attacker_value) score += (victim_value - attacker_value) / 80;
+        if (victim_value > attacker_value) score += (victim_value - attacker_value) / 40;  // amplified sac bonus (Patricia inspiration)
     }
 
     Bitboard king = pos.pieces(make_piece(color, PieceType::King));
@@ -1089,6 +1090,41 @@ int evaluate(const Position& pos) {
     }
 
     white_score += static_cast<int>(g_graph_bias * 10);
+
+    // Patricia-inspired aggression: bonus when the root side has sacrificed
+    // material (lower than at root search start) *and* maintains attacking
+    // pressure. This makes the engine "believe in" its sacs and play for
+    // knockout rather than chicken out. Asymmetric in the sense that we track
+    // from the original root side.
+    {
+        using lulzfish::search::root_material;
+        int root_w = root_material(Color::White);
+        int root_b = root_material(Color::Black);
+        if (root_w | root_b) {  // nonzero means search active with snapshot
+            int cur_w = 0, cur_b = 0;
+            // recompute current (cheap, 5 piece types)
+            for (int pt = 1; pt <= 5; ++pt) {
+                PieceType p = static_cast<PieceType>(pt);
+                cur_w += popcount(pos.pieces(make_piece(Color::White, p))) * PIECE_VALUES[pt];
+                cur_b += popcount(pos.pieces(make_piece(Color::Black, p))) * PIECE_VALUES[pt];
+            }
+            int pressure_w = king_attacker_pressure(pos, Color::White);
+            int pressure_b = king_attacker_pressure(pos, Color::Black);
+            if (cur_w < root_w) {
+                int delta = root_w - cur_w;
+                // reward the saccer (white) more if still has pressure or is "winning" per current white_score
+                int bonus = (delta / 8) + (pressure_w * 3);
+                if (white_score > 0) bonus += delta / 6;  // extra when positionally up
+                white_score += bonus;
+            }
+            if (cur_b < root_b) {
+                int delta = root_b - cur_b;
+                int bonus = (delta / 8) + (pressure_b * 3);
+                if (white_score < 0) bonus += delta / 6;
+                white_score -= bonus;
+            }
+        }
+    }
 
     return pos.side_to_move() == Color::White ? white_score : -white_score;
 }
