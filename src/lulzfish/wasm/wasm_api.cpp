@@ -19,9 +19,18 @@ namespace {
 Position g_position;
 std::vector<Move> g_moves;
 std::string g_last_result;
+// Contempt (cp) to discourage draws for more aggressive/decisive play.
+// Default 30 (Patricia-inspired). Set from JS.
+int g_contempt = 30;
+// Per-move thinking time for the engine's own moves (ms). The engine runs
+// iterative deepening up to kMaxWasmDepth and returns the best move from the last
+// completed depth when the clock runs out — far stronger than a fixed shallow
+// depth. Set from JS via lulzfish_set_move_budget(). 0 => fixed-depth fallback.
+int g_move_budget_ms = 2500;
 lulzfish::search::SearchResult g_last_search;
 
-constexpr int kMaxWasmDepth = 6;
+// Cap for iterative deepening; the time budget normally stops the search first.
+constexpr int kMaxWasmDepth = 24;
 constexpr size_t kMaxGraphRelations = 400;
 
 std::string json_escape(std::string_view text) {
@@ -166,6 +175,26 @@ lulzfish::search::SearchResult run_search(int depth) {
     lulzfish::search::SearchLimits limits;
     limits.depth = std::clamp(depth, 1, kMaxWasmDepth);
     limits.threads = 1;
+    limits.contempt = g_contempt;
+    Position search_pos = g_position;
+    lulzfish::search::SearchResult result = lulzfish::search::search_root(search_pos, limits);
+    g_last_search = result;
+    return result;
+}
+
+// Time-budgeted search for the engine's own moves: iterative deepening to a deep
+// cap, stopped by the per-move clock. This is what gives "genius"-level play
+// versus a fixed shallow depth.
+lulzfish::search::SearchResult run_search_timed() {
+    lulzfish::search::SearchLimits limits;
+    limits.threads = 1;
+    limits.contempt = g_contempt;
+    if (g_move_budget_ms > 0) {
+        limits.movetime_ms = g_move_budget_ms;
+        limits.depth = kMaxWasmDepth;   // high cap; the clock governs real depth
+    } else {
+        limits.depth = 6;               // fallback if no budget is set
+    }
     Position search_pos = g_position;
     lulzfish::search::SearchResult result = lulzfish::search::search_root(search_pos, limits);
     g_last_search = result;
@@ -261,8 +290,8 @@ const char* store_error(std::string_view message) {
     return store_result(std::string("{\"ok\":false,\"error\":\"") + escaped + "\"}");
 }
 
-Move best_move_for_depth(int depth) {
-    lulzfish::search::SearchResult result = run_search(depth);
+Move best_move_for_depth([[maybe_unused]] int depth) {
+    lulzfish::search::SearchResult result = run_search_timed();
     return result.best_move;
 }
 
@@ -382,6 +411,22 @@ int lulzfish_evaluate() {
 void lulzfish_clear_search() {
     lulzfish::search::clear_search_state();
     g_last_search = {};
+}
+
+// Contempt (cp). Positive makes engine avoid draws for super-aggressive style
+// (Patricia-inspired, default 30). The old "capture aversion" setter name is
+// kept for wasm JS compat but now controls contempt instead of the removed
+// defensive pacifist logic. Returns the value in effect.
+int lulzfish_set_capture_aversion(int centipawns) {
+    g_contempt = std::clamp(centipawns, -100, 100);
+    return g_contempt;
+}
+
+// Per-move thinking time (ms) for the engine's own moves. Higher = stronger and
+// slower. 0 falls back to a fixed depth. Returns the clamped value in effect.
+int lulzfish_set_move_budget(int ms) {
+    g_move_budget_ms = std::clamp(ms, 0, 60000);
+    return g_move_budget_ms;
 }
 
 const char* lulzfish_analyze(int depth) {

@@ -84,6 +84,8 @@ From day one:
 
 ## Phased Roadmap (High Level)
 
+**Aggressive personality update (June 2026)**: To realize a "super aggressive" style inspired by Patricia (Adam-Kulju), the engine now defaults to +30 contempt (discourages draws), has the former CaptureAversion/pacifist logic completely removed, amplifies sacrifice bonuses in relational eval, adds root-relative material-delta + king-pressure bonuses (engine "believes in" its own sacs and keeps attacking even when down material), and relaxed many hand-crafted root opening priors that previously penalized gambits/initiative. Search regression cases updated for the new style while retaining blunder-avoidance guardrails. See search.cpp (g_contempt, root_material tracking) and graph_eval.cpp (sac/pressure delta logic). Patricia's main aggression comes from specialized nets; here we approximate via explicit terms + contempt + eval bias until learned components can be aggression-fine-tuned.
+
 **Current Verified Baseline (May 2026)**
 - Move generation and make/unmake pass the bundled standard perft suite exactly in Release and Debug builds.
 - Castling, en passant, and all four promotion piece types are covered by the current perft positions.

@@ -43,9 +43,6 @@ static constexpr int ROOT_ITALIAN_H3_BONUS = 140;
 static constexpr int ROOT_ITALIAN_EARLY_ND5_PENALTY = 90;
 static constexpr int ROOT_ENGLISH_E3_BONUS = 520;
 static constexpr int ROOT_ENGLISH_G3_BONUS = 45;
-static constexpr int ROOT_ENGLISH_IMMEDIATE_D4_PENALTY = 90;
-static constexpr int ROOT_ENGLISH_IMMEDIATE_E4_PENALTY = 120;
-static constexpr int ROOT_ENGLISH_NF3_PENALTY = 120;
 
 thread_local TranspositionTable tt(16); // 16MB TT per search thread
 
@@ -55,6 +52,39 @@ thread_local Move killers[MAX_PLY][2] = {};  // [ply][slot]
 
 std::atomic<std::uint64_t> g_nodes_searched{0};
 
+// Time management. When g_use_deadline is set, search threads poll the clock
+// every few thousand nodes and raise g_stop once g_deadline passes. The
+// iterative-deepening loop then discards the partially-searched depth and keeps
+// the result from the last fully completed one.
+std::atomic<bool> g_stop{false};
+bool g_use_deadline = false;
+std::chrono::steady_clock::time_point g_deadline;
+std::uint64_t g_max_nodes = 0;   // 0 = no node limit
+
+// Root material snapshot for Patricia-style aggression (bonuses for sacrificing
+// material from the root position when accompanied by strong attack). Set at
+// the beginning of each root search.
+thread_local int g_root_material[2] = {0, 0}; // [Color::White=0, Color::Black=1]
+
+thread_local int g_contempt = 30;  // copied from limits at root search start
+
+// Accessors for eval to use root material snapshot (Patricia aggression).
+int root_material(Color c) {
+    return g_root_material[static_cast<int>(c)];
+}
+
+namespace {
+constexpr int kPieceVal[7] = {0, 100, 320, 330, 500, 900, 0}; // no king for delta
+
+int compute_material(const Position& pos, Color c) {
+    int m = 0;
+    for (int pt = 1; pt <= 5; ++pt) {  // P..Q
+        m += popcount(pos.pieces(make_piece(c, static_cast<PieceType>(pt)))) * kPieceVal[pt];
+    }
+    return m;
+}
+} // namespace
+
 std::uint64_t nodes_searched() {
     return g_nodes_searched.load(std::memory_order_relaxed);
 }
@@ -63,10 +93,26 @@ void reset_nodes_searched() {
     g_nodes_searched.store(0, std::memory_order_relaxed);
 }
 
+bool search_stopped() {
+    return g_stop.load(std::memory_order_relaxed);
+}
+
 namespace {
 
+// Per-thread throttle so we only read the (relatively expensive) clock
+// occasionally rather than on every node.
+thread_local int g_time_check_counter = 0;
+
 inline void inc_node() {
-    g_nodes_searched.fetch_add(1, std::memory_order_relaxed);
+    std::uint64_t n = g_nodes_searched.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (g_max_nodes && n >= g_max_nodes) {
+        g_stop.store(true, std::memory_order_relaxed);
+    }
+    if (g_use_deadline && (++g_time_check_counter & 2047) == 0) {
+        if (std::chrono::steady_clock::now() >= g_deadline) {
+            g_stop.store(true, std::memory_order_relaxed);
+        }
+    }
 }
 
 } // namespace
@@ -246,9 +292,9 @@ int nimzo_adjustment(const Position& pos, Move move) {
     if (from_sq(move) == E2 && to_sq(move) == E3) return 60;
     if (from_sq(move) == D1 && to_sq(move) == C2) return 60;
 
-    // Risky: f3, Nf3
-    if (from_sq(move) == F2 && to_sq(move) == F3) return -60;
-    if (from_sq(move) == G1 && to_sq(move) == F3) return -60;
+    // Aggressive development (was "risky")
+    if (from_sq(move) == F2 && to_sq(move) == F3) return +40;
+    if (from_sq(move) == G1 && to_sq(move) == F3) return +40;
 
     return 0;
 }
@@ -319,9 +365,9 @@ int dutch_adjustment(const Position& pos, Move move) {
     if (from_sq(move) == G8 && to_sq(move) == F6 && pos.piece_on(G8) == Piece::BlackKnight)
         return ROOT_DUTCH_DEVELOPMENT_BONUS;
 
-    // Bad: e5 gambit
+    // Aggressive: e5 counter-gambit (Patricia style - go for it)
     if (is_dutch_gambit(pos, move))
-        return -ROOT_DUTCH_GAMBIT_PENALTY;
+        return +ROOT_DUTCH_GAMBIT_PENALTY;  // was penalty, now reward initiative/sac style
 
     return 0;
 }
@@ -405,13 +451,13 @@ int english_adjustment(const Position& pos, Move move) {
         return ROOT_ENGLISH_G3_BONUS;
     }
     if (from_sq(move) == D2 && to_sq(move) == D4) {
-        return -ROOT_ENGLISH_IMMEDIATE_D4_PENALTY;
+        return +30;  // aggressive center (flipped from penalty)
     }
     if (from_sq(move) == E2 && to_sq(move) == E4) {
-        return -ROOT_ENGLISH_IMMEDIATE_E4_PENALTY;
+        return +20;
     }
     if (from_sq(move) == G1 && to_sq(move) == F3) {
-        return -ROOT_ENGLISH_NF3_PENALTY;
+        return +20;
     }
 
     return 0;
@@ -517,7 +563,8 @@ int qsearch(Position& pos, int alpha, int beta, int checks_left = 1, int ply = 0
     inc_node();
     if (pv) { pv[0] = MOVE_NONE; }
 
-    if (ply > 0 && pos.is_repetition()) return 0;
+    if (search_stopped()) return 0;
+    if (ply > 0 && pos.is_repetition()) return -g_contempt;
 
     bool in_check = pos.is_check();
 
@@ -533,7 +580,7 @@ int qsearch(Position& pos, int alpha, int beta, int checks_left = 1, int ply = 0
 
     if (moves.empty()) {
         if (in_check) return -MATE + ply;
-        return stand_pat;
+        return -g_contempt;  // stalemate as draw (contempt discourages forcing/allowing it)
     }
 
     // Collect forcing moves and sort by SEE / capture value (best first).
@@ -593,7 +640,8 @@ int alpha_beta(Position& pos, int depth, int alpha, int beta, int extensions_lef
     inc_node();
     if (pv) { pv[0] = MOVE_NONE; }
 
-    if (ply > 0 && pos.is_repetition()) return 0;
+    if (search_stopped()) return 0;
+    if (ply > 0 && pos.is_repetition()) return -g_contempt;
 
     if (depth <= 0) {
         return qsearch(pos, alpha, beta, 1, ply, pv);
@@ -631,7 +679,7 @@ int alpha_beta(Position& pos, int depth, int alpha, int beta, int extensions_lef
         if (in_check) {
             return -MATE + ply;
         }
-        return 0;
+        return -g_contempt;  // stalemate draw with contempt (aggressive: avoid draws)
     }
 
     // Basic ordering using SEE + capture value + killers + history
@@ -861,8 +909,19 @@ SearchResult search_root_depth_parallel(Position& pos, int depth, const std::vec
     std::vector<std::thread> workers;
     workers.reserve(static_cast<size_t>(worker_count));
 
+    // Capture root tls state (contempt + material snapshot) to propagate into
+    // worker threads (thread_locals are not automatically inherited across
+    // std::thread creation). This ensures aggression/ contempt logic and
+    // sac-delta bonuses are active in parallel searches.
+    int cap_contempt = g_contempt;
+    int cap_mat_w = g_root_material[static_cast<int>(Color::White)];
+    int cap_mat_b = g_root_material[static_cast<int>(Color::Black)];
+
     for (int worker = 0; worker < worker_count; ++worker) {
-        workers.emplace_back([&, child_depth] {
+        workers.emplace_back([&, child_depth, cap_contempt, cap_mat_w, cap_mat_b] {
+            g_contempt = cap_contempt;
+            g_root_material[static_cast<int>(Color::White)] = cap_mat_w;
+            g_root_material[static_cast<int>(Color::Black)] = cap_mat_b;
             while (true) {
                 size_t index = next_index.fetch_add(1, std::memory_order_relaxed);
                 if (index >= ordered.size()) break;
@@ -914,9 +973,35 @@ SearchResult search_root(Position& pos, SearchLimits limits, SearchInfoCallback 
     reset_nodes_searched();
     const auto started = std::chrono::steady_clock::now();
 
+    // Arm the time budget (if any). Reserve a small overhead margin so we hand
+    // the move back before the GUI's clock actually expires.
+    g_stop.store(false, std::memory_order_relaxed);
+    g_use_deadline = limits.movetime_ms > 0;
+    g_max_nodes = limits.max_nodes;
+    g_contempt = limits.contempt;
+
+    // Snapshot root material for aggression (sacrifice) bonuses.
+    g_root_material[static_cast<int>(Color::White)] =
+        compute_material(pos, Color::White);
+    g_root_material[static_cast<int>(Color::Black)] =
+        compute_material(pos, Color::Black);
+    if (g_use_deadline) {
+        int budget = std::max(1, limits.movetime_ms - 20);
+        g_deadline = started + std::chrono::milliseconds(budget);
+    }
+
     // Iterative deepening seeds the TT/hash move for deeper root searches.
     for (int depth = 1; depth <= max_depth; ++depth) {
-        result = search_root_depth(pos, depth, threads);
+        SearchResult iter = search_root_depth(pos, depth, threads);
+
+        // If a limit (time or nodes) fired mid-iteration, the result is
+        // incomplete — keep the previous fully-searched depth. Depth 1 is always
+        // accepted so we never hand back a null move under a tiny budget.
+        if (depth > 1 && search_stopped()) {
+            break;
+        }
+
+        result = iter;
         result.depth = depth;
         result.nodes = nodes_searched();
         result.time_ms = static_cast<int>(
@@ -926,8 +1011,20 @@ SearchResult search_root(Position& pos, SearchLimits limits, SearchInfoCallback 
         if (on_info) {
             on_info(result);
         }
+
+        // Stop deepening if we are unlikely to finish another iteration in the
+        // remaining time. Each ply tends to cost several times the previous, so
+        // once ~50% of the budget is gone a new iteration rarely completes.
+        if (g_use_deadline) {
+            if (search_stopped()) break;
+            auto elapsed = std::chrono::steady_clock::now() - started;
+            if (elapsed * 2 >= (g_deadline - started)) break;
+        }
     }
 
+    g_use_deadline = false;
+    g_max_nodes = 0;
+    g_stop.store(false, std::memory_order_relaxed);
     return result;
 }
 

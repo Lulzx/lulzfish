@@ -26,6 +26,7 @@ namespace lulzfish::uci {
 static Position current_position;
 static bool position_set = false;
 static int search_threads = 1;
+static int g_contempt = 30;  // default per Patricia: discourage avoidable draws for more decisive/aggressive games
 
 static int max_search_threads() {
     unsigned count = std::thread::hardware_concurrency();
@@ -76,12 +77,13 @@ static bool apply_uci_move(Position& pos, const std::string& move_text) {
 }
 
 static void handle_uci() {
-    std::cout << "id name Lulzfish 0.5.0 (Verified Baseline)\n";
+    std::cout << "id name Lulzfish 0.5.0 (Super Aggressive - Patricia inspired)\n";
     std::cout << "id author lulz-chess project\n";
     std::cout << "option name Threads type spin default 1 min 1 max "
               << max_search_threads() << "\n";
     std::cout << "option name EvalFile type string default <empty>\n";
     std::cout << "option name NNUEFile type string default <empty>\n";
+    std::cout << "option name Contempt type spin default 30 min -100 max 100\n";
     std::cout << "uciok\n";
 }
 
@@ -146,6 +148,9 @@ static void handle_setoption(const std::vector<std::string>& tokens) {
 
     if (name == "Threads" && !value.empty()) {
         search_threads = std::clamp(std::stoi(value), 1, max_search_threads());
+    } else if (name == "Contempt" && !value.empty()) {
+        g_contempt = std::clamp(std::stoi(value), -100, 100);
+        std::cout << "info string Contempt " << g_contempt << "\n";
     } else if (name == "EvalFile" && !value.empty() && value != "<empty>") {
         // Loads the learned MLP residual evaluator. Off unless a file is set,
         // so the handcrafted baseline remains the default. Silently no-ops if
@@ -331,6 +336,7 @@ static void handle_go(const std::vector<std::string>& tokens) {
     SearchLimits limits;
     limits.depth = 4;
     limits.threads = search_threads;
+    limits.contempt = g_contempt;
 
     int depth_token = 0;
     int movetime = 0;
